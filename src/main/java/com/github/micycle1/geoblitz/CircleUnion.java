@@ -42,13 +42,13 @@ import org.locationtech.jts.geom.Polygon;
  * </ol>
  *
  * <p>
- * Classification is exact floating-point, intersection points are computed
- * once and shared by ID rather than re-derived and snapped, and all hot loops
- * run over flat primitive arrays. Degenerate inputs that break the
- * exact-topology invariants (e.g. three circles passing through the same
- * point) throw {@link IllegalStateException} rather than producing corrupt
- * output. Exact duplicate circles (bit-identical centers) are deduplicated up
- * front; near-duplicates are handled by the regular engulf/intersect logic.
+ * Classification is exact floating-point, intersection points are computed once
+ * and shared by ID rather than re-derived and snapped, and all hot loops run
+ * over flat primitive arrays. Degenerate inputs that break the exact-topology
+ * invariants (e.g. three circles passing through the same point) throw
+ * {@link IllegalStateException} rather than producing corrupt output. Exact
+ * duplicate circles (bit-identical centers) are deduplicated up front;
+ * near-duplicates are handled by the regular engulf/intersect logic.
  *
  * <pre>{@code
  * CircleUnion cu = new CircleUnion();

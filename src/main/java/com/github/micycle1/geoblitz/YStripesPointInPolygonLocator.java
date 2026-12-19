@@ -40,8 +40,8 @@ final class YStripesPointInPolygonLocator implements PointOnGeometryLocator {
 	/** Rings with at most this many segments are scanned directly (one stripe). */
 	private static final int SMALL_RING_SEGS = 8;
 	/**
-	 * Target number of additional segment-stripe mappings per segment; trades
-	 * index size against candidates per query.
+	 * Target number of additional segment-stripe mappings per segment; trades index
+	 * size against candidates per query.
 	 */
 	private static final double MAPPING_BUDGET = 4.0;
 	/** Polygons with at least this many holes get a Y-stripe index over holes. */
@@ -184,9 +184,8 @@ final class YStripesPointInPolygonLocator implements PointOnGeometryLocator {
 	}
 
 	/**
-	 * Maps a Y-coordinate to a stripe. Used identically at construction and
-	 * lookup, so a value always maps to the same stripe. Assumes
-	 * {@code y >= minY}.
+	 * Maps a Y-coordinate to a stripe. Used identically at construction and lookup,
+	 * so a value always maps to the same stripe. Assumes {@code y >= minY}.
 	 */
 	private static int stripe(double y, double minY, double scale, int lastStripe) {
 		return Math.min((int) ((y - minY) * scale), lastStripe);
@@ -240,8 +239,8 @@ final class YStripesPointInPolygonLocator implements PointOnGeometryLocator {
 	}
 
 	/**
-	 * Per-ring Y-stripe index. Segments are stored with their endpoints ordered
-	 * by ascending Y, packed as {@code [yLo, yHi, xLo, xHi]}.
+	 * Per-ring Y-stripe index. Segments are stored with their endpoints ordered by
+	 * ascending Y, packed as {@code [yLo, yHi, xLo, xHi]}.
 	 */
 	private static final class RingIndex {
 		final double minX, minY, maxX, maxY;

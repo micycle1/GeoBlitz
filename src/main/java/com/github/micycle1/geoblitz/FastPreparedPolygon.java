@@ -29,8 +29,8 @@ import org.locationtech.jts.noding.SegmentStringUtil;
  * boundary-segment intersection tests.</li>
  * </ul>
  * Both components are built eagerly during construction, so instances are
- * immediately safe for concurrent read-only use and queries avoid the
- * per-call {@code synchronized} lazy initialization of the JTS class.
+ * immediately safe for concurrent read-only use and queries avoid the per-call
+ * {@code synchronized} lazy initialization of the JTS class.
  * <p>
  * Intended for build-once, query-many workloads: repeated
  * {@code intersects}/{@code contains}/{@code covers}/{@code containsProperly}
@@ -85,10 +85,10 @@ public class FastPreparedPolygon extends PreparedPolygon {
 
 	/**
 	 * A {@link FastSegmentSetIntersectionFinder} whose segment index is a
-	 * {@link FastMCIndexSegmentSetMutualIntersector} (backed by an HPR-tree)
-	 * rather than the STR-tree-based JTS default. The superclass is initialized
-	 * with an empty segment set so its internal index is never populated; all
-	 * queries are routed to the HPR-tree index via the overridden methods.
+	 * {@link FastMCIndexSegmentSetMutualIntersector} (backed by an HPR-tree) rather
+	 * than the STR-tree-based JTS default. The superclass is initialized with an
+	 * empty segment set so its internal index is never populated; all queries are
+	 * routed to the HPR-tree index via the overridden methods.
 	 */
 	private static final class HPRSegmentSetIntersectionFinder extends FastSegmentSetIntersectionFinder {
 

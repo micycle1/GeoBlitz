@@ -207,8 +207,8 @@ public class HPRtreeX<T> {
 	 *
 	 * @param x            point x-coordinate
 	 * @param y            point y-coordinate
-	 * @param evaluator    function applied to each item whose envelope contains
-	 *                     the point
+	 * @param evaluator    function applied to each item whose envelope contains the
+	 *                     point
 	 * @param initialValue initial result, also returned if no items match
 	 * @param lowerBound   smallest possible result
 	 * @return the minimum result
@@ -330,7 +330,8 @@ public class HPRtreeX<T> {
 	}
 
 	/**
-	 * Point-in-box test against bounds laid out as {@code [minX, minY, maxX, maxY]}.
+	 * Point-in-box test against bounds laid out as
+	 * {@code [minX, minY, maxX, maxY]}.
 	 */
 	private static boolean containsPoint(double[] b, int i, double x, double y) {
 		return x >= b[i] && x <= b[i + 2] && y >= b[i + 1] && y <= b[i + 3];
@@ -406,8 +407,8 @@ public class HPRtreeX<T> {
 	}
 
 	/**
-	 * Writes the bounding box of the (non-empty) bounds {@code source[from, to)}
-	 * to {@code target[offset, offset + 4)}. Bounds are laid out as
+	 * Writes the bounding box of the (non-empty) bounds {@code source[from, to)} to
+	 * {@code target[offset, offset + 4)}. Bounds are laid out as
 	 * {@code [minX, minY, maxX, maxY]}.
 	 */
 	private static void aggregateBounds(double[] source, int from, int to, double[] target, int offset) {

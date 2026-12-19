@@ -305,10 +305,9 @@ public final class CircleIndex<T> {
 	 * <p>
 	 * This is the enumerating counterpart to {@link #existsWithinMetric}, which
 	 * only reports whether a match exists; here every match is reported to
-	 * {@code visitor}. See {@link #existsWithinMetric} for the meaning of
-	 * {@code R} and {@code limitMetric}, including the requirement that
-	 * {@code R} be an upper bound on every stored circle's radius for correct
-	 * pruning.
+	 * {@code visitor}. See {@link #existsWithinMetric} for the meaning of {@code R}
+	 * and {@code limitMetric}, including the requirement that {@code R} be an upper
+	 * bound on every stored circle's radius for correct pruning.
 	 *
 	 * @param qx          query point x-coordinate
 	 * @param qy          query point y-coordinate
