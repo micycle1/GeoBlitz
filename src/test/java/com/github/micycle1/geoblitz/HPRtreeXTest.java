@@ -99,12 +99,25 @@ public class HPRtreeXTest {
 			assertEquals(minDistSq, foundDistSq, 2.0 * EPS * minDist + EPS * EPS, "Squared distance mismatch for query " + qi);
 			// Also validate squared result is consistent with linear minimum (tie-safe)
 			assertEquals(minDist, Math.sqrt(foundDistSq), EPS, "Squared nearest not consistent with linear min for query " + qi);
+			assertEquals(foundDistSq, tree.nearestDistanceSq(q, distSqFn), 0.0, "nearestDistanceSq mismatch for query " + qi);
 		}
 
 		// Also test empty tree returns null for both variants
 		HPRtreeX<Coordinate> emptyTree = new HPRtreeX<>();
 		assertNull(emptyTree.nearestNeighbor(new Coordinate(0, 0), distFn), "Empty tree (linear) must return null");
 		assertNull(emptyTree.nearestNeighborSq(new Coordinate(0, 0), distSqFn), "Empty tree (squared) must return null");
+		assertTrue(Double.isNaN(emptyTree.nearestDistanceSq(new Coordinate(0, 0), distSqFn)), "Empty tree must return NaN distance");
+
+		// small tree (linear-scan path, no internal layers)
+		HPRtreeX<Coordinate> small = new HPRtreeX<>(16);
+		for (int i = 0; i < 5; i++) {
+			Coordinate c = items.get(i);
+			small.insert(new Envelope(c), c);
+		}
+		for (int qi = 0; qi < 200; qi++) {
+			Coordinate q = new Coordinate(rnd.nextDouble() * 1000.0, rnd.nextDouble() * 1000.0);
+			assertEquals(distSqFn.distance(q, small.nearestNeighborSq(q, distSqFn)), small.nearestDistanceSq(q, distSqFn), 0.0);
+		}
 	}
 
 	@Test

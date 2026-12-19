@@ -650,6 +650,125 @@ public class HPRtreeX<T> {
 		return nearestNeighborInternal(q, distSqFn, true);
 	}
 
+	/**
+	 * Returns the minimum <em>squared</em> distance from {@code q} to any item,
+	 * according to the user-supplied squared distance function {@code distSqFn}.
+	 * <p>
+	 * Performs the same best-first traversal as
+	 * {@link #nearestNeighborSq(Coordinate, DistanceToItem)}, but returns the best
+	 * distance found rather than the winning item. This saves callers from
+	 * re-evaluating the distance to the returned item.
+	 * </p>
+	 *
+	 * @param q        the query coordinate
+	 * @param distSqFn a callback that computes the <em>squared</em> distance
+	 *                 between {@code q} and an item
+	 * @return the minimum squared distance, or {@link Double#NaN} if the tree is
+	 *         empty
+	 */
+	@SuppressWarnings("unchecked")
+	public double nearestDistanceSq(Coordinate q, DistanceToItem<T> distSqFn) {
+		build();
+		if (numItems == 0) {
+			return Double.NaN;
+		}
+
+		final double qx = q.x, qy = q.y;
+
+		final double[] itemBoundsLocal = this.itemBounds;
+		final Object[] itemValuesLocal = this.itemValues;
+		final double[] nodeBoundsLocal = this.nodeBounds;
+		final int[] lsi = this.layerStartIndex;
+		final int nodeCap = this.nodeCapacity;
+		final int nItems = this.numItems;
+
+		double bestDistSq = Double.POSITIVE_INFINITY;
+
+		if (lsi == null) {
+			for (int itemIndex = 0; itemIndex < nItems; itemIndex++) {
+				final int o = itemIndex << 2;
+				if (pointToRectDistanceSquared(qx, qy, itemBoundsLocal[o], itemBoundsLocal[o + 1], itemBoundsLocal[o + 2],
+						itemBoundsLocal[o + 3]) >= bestDistSq) {
+					continue;
+				}
+				final double dSq = distSqFn.distance(q, (T) itemValuesLocal[itemIndex]);
+				if (dSq < bestDistSq) {
+					bestDistSq = dSq;
+					if (dSq == 0.0) {
+						return 0.0;
+					}
+				}
+			}
+			return bestDistSq;
+		}
+
+		final Scratch sc = acquireScratch();
+		try {
+			final MinHeap H = sc.heap;
+			H.clear();
+
+			final int topLayer = lsi.length - 2;
+			final int topStart = lsi[topLayer];
+			final int topSize = lsi[topLayer + 1] - topStart;
+
+			for (int off = 0; off < topSize; off += 4) {
+				final int ni = topStart + off;
+				final double mdSq = pointToRectDistanceSquared(qx, qy, nodeBoundsLocal[ni], nodeBoundsLocal[ni + 1], nodeBoundsLocal[ni + 2],
+						nodeBoundsLocal[ni + 3]);
+				if (mdSq < bestDistSq) {
+					H.push(mdSq, topLayer, off);
+				}
+			}
+
+			while (!H.isEmpty()) {
+				if (H.peekKey() >= bestDistSq) {
+					break;
+				}
+
+				final int layer = H.peekLayer();
+				final int off = H.peekOff();
+				H.pop();
+
+				if (layer == 0) {
+					final int blockStart = (off >>> 2) * nodeCap;
+					final int blockEnd = Math.min(blockStart + nodeCap, nItems);
+					for (int itemIndex = blockStart; itemIndex < blockEnd; itemIndex++) {
+						final int o = itemIndex << 2;
+						if (pointToRectDistanceSquared(qx, qy, itemBoundsLocal[o], itemBoundsLocal[o + 1], itemBoundsLocal[o + 2],
+								itemBoundsLocal[o + 3]) >= bestDistSq) {
+							continue;
+						}
+						final double dSq = distSqFn.distance(q, (T) itemValuesLocal[itemIndex]);
+						if (dSq < bestDistSq) {
+							bestDistSq = dSq;
+							if (dSq == 0.0) {
+								return 0.0;
+							}
+						}
+					}
+				} else {
+					final int childLayer = layer - 1;
+					final int childStart = lsi[childLayer];
+					final int childSize = lsi[childLayer + 1] - childStart;
+					final int blockStart = off * nodeCap;
+					final int blockEnd = Math.min(childSize, blockStart + (nodeCap << 2));
+					for (int childOff = blockStart; childOff < blockEnd; childOff += 4) {
+						final int ni = childStart + childOff;
+						final double mdSq = pointToRectDistanceSquared(qx, qy, nodeBoundsLocal[ni], nodeBoundsLocal[ni + 1], nodeBoundsLocal[ni + 2],
+								nodeBoundsLocal[ni + 3]);
+						if (mdSq < bestDistSq) {
+							H.push(mdSq, childLayer, childOff);
+						}
+					}
+				}
+			}
+
+			return bestDistSq;
+		} finally {
+			releaseScratch(sc);
+		}
+	}
+
 	@SuppressWarnings("unchecked")
 	private T nearestNeighborInternal(Coordinate q, DistanceToItem<T> distFn, boolean squared) {
 		build();

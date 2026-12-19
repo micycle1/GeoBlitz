@@ -33,11 +33,13 @@ public class BenchmarkPointDistanceIndex {
     private Geometry geometry;
     private Coordinate[] queryPoints;
     private PointDistanceIndex ild;
+    private PointDistanceIndexLegacy legacy;
+    private PointDistanceIndexQueryEval queryEval;
     private IndexedFacetDistance ifd;
 
     private static final int NUM_QUERIES = 10_000;
 
-    @Param({ "100", "1000", "5000" })
+    @Param({ "100", "1000", "5000", "50000" })
     public int nPoints;
 
     @Setup(Level.Trial)
@@ -48,6 +50,8 @@ public class BenchmarkPointDistanceIndex {
 
         // Initialize both indexes
         ild = new PointDistanceIndex(geometry);
+        legacy = new PointDistanceIndexLegacy(geometry);
+        queryEval = new PointDistanceIndexQueryEval(geometry);
         ifd = new IndexedFacetDistance(geometry);
 
         // Generate random query points
@@ -76,6 +80,56 @@ public class BenchmarkPointDistanceIndex {
         for (Coordinate c : queryPoints) {
             bh.consume(ild.unsignedDistance(c));
         }
+    }
+
+    @Benchmark
+    @OperationsPerInvocation(NUM_QUERIES)
+    public void benchPointDistanceIndexXY(Blackhole bh) {
+        for (Coordinate c : queryPoints) {
+            bh.consume(ild.unsignedDistance(c.x, c.y));
+        }
+    }
+
+    @Benchmark
+    @OperationsPerInvocation(NUM_QUERIES)
+    public void benchPointDistanceIndexSigned(Blackhole bh) {
+        for (Coordinate c : queryPoints) {
+            bh.consume(ild.distance(c));
+        }
+    }
+
+    @Benchmark
+    @OperationsPerInvocation(NUM_QUERIES)
+    public void benchLegacy(Blackhole bh) {
+        for (Coordinate c : queryPoints) {
+            bh.consume(legacy.unsignedDistance(c));
+        }
+    }
+
+    @Benchmark
+    @OperationsPerInvocation(NUM_QUERIES)
+    public void benchLegacySigned(Blackhole bh) {
+        for (Coordinate c : queryPoints) {
+            bh.consume(legacy.distance(c));
+        }
+    }
+
+    @Benchmark
+    @OperationsPerInvocation(NUM_QUERIES)
+    public void benchQueryEval(Blackhole bh) {
+        for (Coordinate c : queryPoints) {
+            bh.consume(queryEval.unsignedDistance(c));
+        }
+    }
+
+    @Benchmark
+    public Object buildPointDistanceIndex() {
+        return new PointDistanceIndex(geometry);
+    }
+
+    @Benchmark
+    public Object buildLegacy() {
+        return new PointDistanceIndexLegacy(geometry);
     }
 
     @Benchmark
