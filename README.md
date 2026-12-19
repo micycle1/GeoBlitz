@@ -34,7 +34,7 @@ Fast union of disks/circles by preserving circular arcs in the boundary represen
 
 #### `CircleIndex`
 A spatial index for circles that supports fast incremental insertion and nearest-circle queries.
-- Internally uses a specialised cover tree with the metric `d(c1, c2) = hypot(dx, dy) + |dr|`.
+- Internally uses a height-balanced bounding volume hierarchy with packed leaf storage and radius-aware pruning.
 - Designed for workloads where circles are added dynamically and queried frequently (e.g., stochastic circle packing or geometric sampling).
 
 #### `FastVariableBuffer`

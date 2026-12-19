@@ -1,52 +1,59 @@
 package com.github.micycle1.geoblitz;
 
-import java.util.Arrays;
+import java.util.Objects;
 
 /**
- * A spatial index for circles that supports fast incremental insertion and
- * nearest-circle queries.
+ * An incremental spatial index for circles supporting fast nearest-circle
+ * (minimum clearance), k-nearest, containment and range queries.
  * <p>
- * Each entry is stored as a circle {@code (x, y, r)} plus an associated value.
- * The structure is designed for workloads where circles are added over time and
- * queried frequently, such as stochastic circle packing or geometric sampling.
+ * Uses a height-balanced binary bounding volume hierarchy (BVH) whose leaves
+ * store circles in packed primitive arrays. Each node bounds the <em>centres</em> of its circles with an
+ * axis-aligned box and records the min/max radius, giving the clearance lower
+ * bound {@code dist(q, box) - maxR} for an entire subtree.
  * <p>
- * Internally this uses a cover tree with the metric
- * {@code d(c1, c2) = hypot(dx, dy) + |dr|}. Point queries are evaluated using
- * an embedding based on the current {@linkplain #maxRadius() maximum inserted
- * radius}, which makes nearest-neighbor search correspond to minimizing circle
- * clearance {@code hypot(q - center) - r}.
+ * Insertion descends by minimum bound enlargement and rebalances with AVL-style
+ * rotations, so tree depth is {@code O(log n)} even for duplicate circles.
  * <p>
- * This implementation is a fusion of the circle-distance metric described in
- * <a href="https://stackoverflow.com/a/21975136/">this Stack Overflow
- * answer</a> and the TinSpin utilities {@code CoverTree} class. The metric is
- * hard-wired into a fast, specialized reimplementation of TinSpin's cover tree,
- * rather than being supplied as a generic distance function over
- * {@code (x, y, r)} tuples.
+ * Coordinates and radii must be finite; radii must be non-negative. Queries
+ * allocate no traversal scratch, so concurrent queries are safe provided the
+ * tree is safely published and not being modified.
  *
+ * @param <T> stored value type
  * @author Michael Carleton
  */
 public final class CircleIndex<T> {
 
-	// tree state
+	/** Default leaf capacity. */
+	public static final int DEFAULT_LEAF_SIZE = 32;
+
+	private static final double INF = Double.POSITIVE_INFINITY;
+
+	private final int leafSize;
 	private Node<T> root;
-	private Node<T> anyLeaf; // for quick detach during rare root-growth
 	private int size;
-	private double maxR;
-
-	// scratch (reused, no allocations during queries)
-	private Node<T>[] stack = null;
-	private double[] dstack = null; // exact metric dist of stacked node (fix 4)
-	private int[] order = null;
-	private double[] keys = null;
-
-	// kNN scratch (bounded max-heap, reused)
-	private Node<T>[] heapNode = null;
-	private double[] heapDist = null;
-	private int heapSize;
 
 	/**
-	 * Returns the number of circles currently stored in the tree.
+	 * Creates an empty tree with the {@linkplain #DEFAULT_LEAF_SIZE default} leaf
+	 * capacity.
+	 */
+	public CircleIndex() {
+		this(DEFAULT_LEAF_SIZE);
+	}
+
+	/**
+	 * Creates an empty tree with the given leaf capacity. Smaller leaves favour
+	 * selective queries; larger leaves favour insertion and broad range queries.
 	 *
+	 * @param leafSize maximum circles per leaf (&gt;= 2)
+	 */
+	public CircleIndex(int leafSize) {
+		if (leafSize < 2) {
+			throw new IllegalArgumentException("leafSize must be >= 2");
+		}
+		this.leafSize = leafSize;
+	}
+
+	/**
 	 * @return the number of indexed circles
 	 */
 	public int size() {
@@ -54,743 +61,669 @@ public final class CircleIndex<T> {
 	}
 
 	/**
-	 * Returns the largest radius inserted so far.
-	 *
-	 * @return the maximum stored circle radius
+	 * @return the largest radius inserted so far (0 if empty)
 	 */
 	public double maxRadius() {
-		return maxR;
+		return root == null ? 0.0 : root.maxR;
 	}
 
-	// circle-circle metric for the cover tree structure
-	private static double dCircleCircle(Node<?> a, Node<?> b) {
-		double dx = a.x - b.x;
-		double dy = a.y - b.y;
-		double dr = a.r - b.r;
-		return Math.sqrt(dx * dx + dy * dy) + Math.abs(dr);
-	}
-
-	// Query embedding distance with R>=r: sqrt(d2) + (R - r)
-	// We try to avoid sqrt most of the time by using squared pruning.
-	private static double queryOffset(double R, Node<?> n) {
-		return (R - n.r); // >=0
-	}
+	// ------------------------------------------------------------------
+	// Insertion
+	// ------------------------------------------------------------------
 
 	/**
-	 * Inserts a circle and its associated value into the index.
+	 * Inserts a circle and its associated value.
 	 *
-	 * @param x     circle center x-coordinate
-	 * @param y     circle center y-coordinate
-	 * @param r     circle radius
-	 * @param value value associated with the circle
+	 * @param x     centre x
+	 * @param y     centre y
+	 * @param r     radius (non-negative)
+	 * @param value associated value
 	 */
 	public void insert(double x, double y, double r, T value) {
-		maxR = Math.max(maxR, r);
-
 		if (root == null) {
-			root = new Node<>(x, y, r, value, 0);
-			anyLeaf = root;
-			size = 1;
-			return;
+			root = new Node<>(leafSize);
+			root.append(x, y, r, value);
+		} else {
+			root = insert(root, x, y, r, value, leafSize);
 		}
-
-		Node<T> xn = new Node<>(x, y, r, value, -1);
-		anyLeaf = xn; // new node is a leaf at insertion time
-
-		if (!root.hasChildren()) {
-			double dist = dCircleCircle(root, xn);
-			int level = levelFromDist(dist);
-			root.level = level + 1;
-			xn.level = level;
-			root.addChild(xn, dist);
-			root.adjustMaxDist(dist);
-			size++;
-			return;
-		}
-
-		insert(root, xn);
 		size++;
 	}
 
-	private void insert(Node<T> p, Node<T> x) {
-		double distPX = dCircleCircle(p, x);
-		double covP = covDist(p.level);
-
-		if (distPX > covP) {
-			// Grow tree upward until x fits.
-			while (distPX > covP) { // BASE=2 => (BASE-1)*covP == covP
-				Node<T> q = detachAnyLeaf(); // O(1) typical
-				q.level = p.level + 1;
-				double dqp = dCircleCircle(q, p);
-				q.addChild(p, dqp);
-				q.adjustMaxDist(dqp + p.maxDist);
-				p = q;
-				distPX = dCircleCircle(p, x);
-				covP = covDist(p.level);
-			}
-
-			x.level = p.level + 1;
-			Node<T> newRoot = x;
-			newRoot.addChild(p, distPX);
-			newRoot.adjustMaxDist(distPX + p.maxDist);
-			root = newRoot;
-			return;
+	private static <T> Node<T> insert(Node<T> n, double x, double y, double r, T value, int leafSize) {
+		if (n.left == null) {
+			n.append(x, y, r, value);
+			return n.count > leafSize ? n.split(leafSize) : n;
 		}
 
-		insertNearestAncestor(p, x, distPX);
-	}
+		Node<T> a = n.left;
+		Node<T> b = n.right;
+		double costA = a.enlargement(x, y, r);
+		double costB = b.enlargement(x, y, r);
 
-	private void insertNearestAncestor(Node<T> p, Node<T> x, double distPX) {
-		double covChild = covDist(p.level - 1);
+		// bounds only grow during insertion
+		n.expand(x, y, r);
 
-		Node<T> best = null;
-		double bestDist = Double.POSITIVE_INFINITY;
-
-		// pick closest child that can cover x
-		for (int i = 0; i < p.nChildren; i++) {
-			Node<T> q = p.children[i];
-			double dqx = dCircleCircle(q, x);
-			if (dqx <= covChild && dqx < bestDist) {
-				bestDist = dqx;
-				best = q;
+		if (costA < costB || (costA == costB && a.height <= b.height)) {
+			int oldHeight = a.height;
+			n.left = insert(a, x, y, r, value, leafSize);
+			if (n.left.height == oldHeight) {
+				return n;
+			}
+		} else {
+			int oldHeight = b.height;
+			n.right = insert(b, x, y, r, value, leafSize);
+			if (n.right.height == oldHeight) {
+				return n;
 			}
 		}
-
-		if (best != null) {
-			insertNearestAncestor(best, x, bestDist);
-			p.adjustMaxDist(distPX);
-			return;
-		}
-
-		x.level = p.level - 1;
-		p.addChild(x, distPX);
-		p.adjustMaxDist(distPX);
-	}
-
-	private Node<T> detachAnyLeaf() {
-		Node<T> leaf = anyLeaf;
-
-		// If leaf is root (tree size 1), root-growth case won't happen anyway.
-		if (leaf == null || leaf.parent == null) {
-			// fallback (rare)
-			leaf = root;
-			while (leaf.hasChildren()) {
-				leaf = leaf.children[0];
-			}
-		}
-
-		Node<T> parent = leaf.parent;
-		parent.removeChildAt(leaf.parentIndex);
-		leaf.parent = null;
-		leaf.parentIndex = -1;
-
-		// pick a new "anyLeaf" cheaply
-		Node<T> cur = parent;
-		while (cur != null && cur.hasChildren()) {
-			cur = cur.children[0];
-		}
-		anyLeaf = (cur != null) ? cur : root;
-
-		// NOTE: We are not tightening maxDist after removal (conservative). Correct,
-		// slightly less pruning.
-		return leaf;
+		return balance(n);
 	}
 
 	/**
-	 * Tests whether the query point lies inside any indexed circle.
+	 * Height-balancing rotation. Children are unordered, so the rotation may also
+	 * pick the grandchild pairing with the tighter union.
+	 */
+	private static <T> Node<T> balance(Node<T> n) {
+		Node<T> a = n.left;
+		Node<T> b = n.right;
+		int delta = a.height - b.height;
+
+		if (delta >= -1 && delta <= 1) {
+			n.height = 1 + Math.max(a.height, b.height);
+			return n;
+		}
+
+		Node<T> tall = delta > 0 ? a : b;
+		Node<T> small = delta > 0 ? b : a;
+		Node<T> u = tall.left;
+		Node<T> v = tall.right;
+
+		// move the shorter grandchild (u) beneath the demoted node
+		if (u.height > v.height || (u.height == v.height && unionCost(small, u) > unionCost(small, v))) {
+			Node<T> tmp = u;
+			u = v;
+			v = tmp;
+		}
+
+		n.join(small, u);
+		tall.join(n, v);
+		return tall;
+	}
+
+	private static double unionCost(Node<?> a, Node<?> b) {
+		return (Math.max(a.maxX, b.maxX) - Math.min(a.minX, b.minX)) + (Math.max(a.maxY, b.maxY) - Math.min(a.minY, b.minY))
+				+ (Math.max(a.maxR, b.maxR) - Math.min(a.minR, b.minR));
+	}
+
+	// ------------------------------------------------------------------
+	// Geometric primitives
+	// ------------------------------------------------------------------
+
+	/** Distance from q to the closed interval [min, max]. */
+	private static double gap(double q, double min, double max) {
+		return Math.max(0.0, Math.max(min - q, q - max));
+	}
+
+	/** Euclidean length with hypot fallback for extreme magnitudes. */
+	private static double length(double dx, double dy) {
+		double d2 = dx * dx + dy * dy;
+		if (d2 >= Double.MIN_NORMAL && d2 < INF) {
+			return Math.sqrt(d2);
+		}
+		if (dx == 0.0 && dy == 0.0) {
+			return 0.0;
+		}
+		return Math.hypot(dx, dy);
+	}
+
+	/** Inclusive test hypot(dx, dy) &lt;= radius, sqrt-free in the normal range. */
+	private static boolean within(double dx, double dy, double radius) {
+		if (radius < 0.0) {
+			return false;
+		}
+		if (radius == 0.0) {
+			return dx == 0.0 && dy == 0.0;
+		}
+		double r2 = radius * radius;
+		if (r2 >= Double.MIN_NORMAL && r2 < INF) {
+			return dx * dx + dy * dy <= r2;
+		}
+		return Math.hypot(dx, dy) <= radius;
+	}
+
+	/** Lower bound on the clearance of every circle in the subtree. */
+	private static double lowerBound(Node<?> n, double qx, double qy) {
+		return length(gap(qx, n.minX, n.maxX), gap(qy, n.minY, n.maxY)) - n.maxR;
+	}
+
+	// ------------------------------------------------------------------
+	// Existence and range queries
+	// ------------------------------------------------------------------
+
+	/**
+	 * Tests whether the query point lies inside (or on) any indexed circle.
 	 *
-	 * @param qx query point x-coordinate
-	 * @param qy query point y-coordinate
-	 * @return {@code true} if the point is contained in at least one stored circle;
-	 *         {@code false} otherwise
+	 * @param qx query x
+	 * @param qy query y
+	 * @return true if some circle contains the point
 	 */
 	public boolean existsInside(double qx, double qy) {
-		if (root == null) {
-			return false;
-		}
-		final double R = maxR;
-		return existsWithinMetric(qx, qy, R, R);
+		return root != null && range(root, qx, qy, 0.0, 0.0, null);
 	}
 
 	/**
-	 * Returns whether any stored circle is within a given metric distance of the
-	 * query.
-	 * <p>
-	 * This is the lower-level query primitive used by the more user-friendly
-	 * helpers. For example, with {@code R = maxRadius}, {@code limitMetric = R}
-	 * tests whether the point lies inside any circle, and
-	 * {@code limitMetric = R + t} tests whether some circle has clearance at most
-	 * {@code t}.
+	 * Returns whether any circle satisfies {@code hypot(q - c) + (R - r) <= limitMetric},
+	 * i.e. has clearance at most {@code limitMetric - R}. With {@code R = maxRadius()},
+	 * {@code limitMetric = R} tests containment.
 	 *
-	 * @param qx          query point x-coordinate
-	 * @param qy          query point y-coordinate
-	 * @param R           query embedding radius, typically {@link #maxRadius()}
-	 * @param limitMetric inclusive metric-distance threshold
-	 * @return {@code true} if any indexed circle satisfies the threshold;
-	 *         {@code false} otherwise
+	 * @param qx          query x
+	 * @param qy          query y
+	 * @param R           embedding radius, typically {@link #maxRadius()}
+	 * @param limitMetric inclusive metric threshold
+	 * @return true if any circle satisfies the threshold
 	 */
 	public boolean existsWithinMetric(double qx, double qy, double R, double limitMetric) {
-		if (root == null) {
-			return false;
-		}
-
-		ensureStack();
-
-		int sp = 0;
-		stack[sp++] = root;
-
-		while (sp != 0) {
-			Node<T> p = stack[--sp];
-
-			// Check p itself within limit without sqrt:
-			// D = sqrt(d2) + (R - r) <= limit <=> sqrt(d2) <= limit - (R - r)
-			double rhs = limitMetric - queryOffset(R, p);
-			if (rhs >= 0) {
-				double dx = qx - p.x, dy = qy - p.y;
-				double d2 = dx * dx + dy * dy;
-				if (d2 <= rhs * rhs) {
-					return true;
-				}
-			}
-
-			if (!p.hasChildren()) {
-				continue;
-			}
-
-			// Push children that cannot be pruned (also sqrt-free):
-			// Need: (sqrt(d2) + (R-rChild)) - maxDistChild <= limit
-			// <=> sqrt(d2) <= limit + maxDistChild - (R - rChild)
-			for (int i = 0; i < p.nChildren; i++) {
-				Node<T> c = p.children[i];
-				double bound = limitMetric + c.maxDist - queryOffset(R, c);
-				if (bound <= 0) {
-					continue; // impossible
-				}
-				double dx = qx - c.x, dy = qy - c.y;
-				double d2 = dx * dx + dy * dy;
-				if (d2 <= bound * bound) {
-					stack[sp++] = c;
-					if (sp == stack.length) {
-						growStack();
-					}
-				}
-			}
-		}
-		return false;
+		return root != null && rangeMetric(qx, qy, R, limitMetric, null);
 	}
 
 	/**
-	 * Callback for {@link #query(double, double, double, double, CircleVisitor)}.
+	 * Callback for {@link #query}.
 	 *
 	 * @param <T> stored value type
 	 */
 	@FunctionalInterface
 	public interface CircleVisitor<T> {
 		/**
-		 * Called once per circle whose metric distance to the query satisfies the
-		 * threshold.
-		 *
-		 * @param x     circle center x-coordinate
-		 * @param y     circle center y-coordinate
-		 * @param r     circle radius
-		 * @param value the circle's stored value
-		 * @return {@code false} to stop the traversal early; {@code true} to continue
+		 * @return {@code false} to stop traversal early
 		 */
 		boolean visit(double x, double y, double r, T value);
 	}
 
 	/**
-	 * Visits every stored circle whose metric distance to the query point is at
-	 * most {@code limitMetric}, in unspecified order.
-	 * <p>
-	 * This is the enumerating counterpart to {@link #existsWithinMetric}, which
-	 * only reports whether a match exists; here every match is reported to
-	 * {@code visitor}. See {@link #existsWithinMetric} for the meaning of {@code R}
-	 * and {@code limitMetric}, including the requirement that {@code R} be an upper
-	 * bound on every stored circle's radius for correct pruning.
-	 *
-	 * @param qx          query point x-coordinate
-	 * @param qy          query point y-coordinate
-	 * @param R           query embedding radius, typically {@link #maxRadius()}
-	 * @param limitMetric inclusive metric-distance threshold
-	 * @param visitor     callback invoked once per matching circle; may return
-	 *                    {@code false} to stop the traversal early
+	 * Visits every circle satisfying the metric threshold (see
+	 * {@link #existsWithinMetric}), in unspecified order. The visitor must not
+	 * modify this tree.
 	 */
 	public void query(double qx, double qy, double R, double limitMetric, CircleVisitor<T> visitor) {
-		if (root == null) {
-			return;
-		}
-
-		ensureStack();
-
-		int sp = 0;
-		stack[sp++] = root;
-
-		while (sp != 0) {
-			Node<T> p = stack[--sp];
-
-			double rhs = limitMetric - queryOffset(R, p);
-			if (rhs >= 0) {
-				double dx = qx - p.x, dy = qy - p.y;
-				double d2 = dx * dx + dy * dy;
-				if (d2 <= rhs * rhs) {
-					if (!visitor.visit(p.x, p.y, p.r, p.value)) {
-						return;
-					}
-				}
-			}
-
-			if (!p.hasChildren()) {
-				continue;
-			}
-
-			for (int i = 0; i < p.nChildren; i++) {
-				Node<T> c = p.children[i];
-				double bound = limitMetric + c.maxDist - queryOffset(R, c);
-				if (bound <= 0) {
-					continue; // impossible
-				}
-				double dx = qx - c.x, dy = qy - c.y;
-				double d2 = dx * dx + dy * dy;
-				if (d2 <= bound * bound) {
-					stack[sp++] = c;
-					if (sp == stack.length) {
-						growStack();
-					}
-				}
-			}
+		Objects.requireNonNull(visitor);
+		if (root != null) {
+			rangeMetric(qx, qy, R, limitMetric, visitor);
 		}
 	}
 
+	private boolean rangeMetric(double qx, double qy, double R, double limit, CircleVisitor<T> visitor) {
+		// When limit and R are close, fold R into limit to avoid cancellation
+		// (limit == R becomes an exact containment test).
+		if (limit >= R * 0.5 && limit * 0.5 <= R) {
+			limit -= R;
+			R = 0.0;
+		}
+		return range(root, qx, qy, R, limit, visitor);
+	}
+
 	/**
-	 * Finds the stored circle with minimum clearance to the query point.
-	 * <p>
-	 * Clearance is {@code hypot(q - center) - radius}, so negative values mean the
-	 * point lies inside the returned circle.
+	 * Returns true when traversal should terminate. A null visitor means an
+	 * existence query.
+	 */
+	private static <T> boolean range(Node<T> n, double qx, double qy, double R, double limit, CircleVisitor<T> visitor) {
+		double reach = limit + (n.maxR - R);
+		if (reach < 0.0) {
+			return false;
+		}
+		if (!within(gap(qx, n.minX, n.maxX), gap(qy, n.minY, n.maxY), reach)) {
+			return false;
+		}
+
+		if (n.left != null) {
+			return range(n.left, qx, qy, R, limit, visitor) || range(n.right, qx, qy, R, limit, visitor);
+		}
+
+		final double[] data = n.data;
+		final int end = n.count * 3;
+		for (int p = 0; p < end; p += 3) {
+			double r = data[p + 2];
+			double t = limit + (r - R);
+			if (t < 0.0) {
+				continue;
+			}
+			double x = data[p];
+			double y = data[p + 1];
+			if (within(qx - x, qy - y, t)) {
+				if (visitor == null || !visitor.visit(x, y, r, n.value(p / 3))) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	// ------------------------------------------------------------------
+	// Nearest / k-nearest
+	// ------------------------------------------------------------------
+
+	/**
+	 * Finds the circle with minimum signed clearance {@code hypot(q - c) - r}.
 	 *
-	 * @param qx query point x-coordinate
-	 * @param qy query point y-coordinate
-	 * @return the nearest-circle result, or {@code null} if the tree is empty
+	 * @return the result, or null if empty
 	 */
 	public Nearest<T> nearest(double qx, double qy) {
 		if (root == null) {
 			return null;
 		}
-		final double R = maxR;
-
-		ensureStack();
-
-		Nearest<T> best = new Nearest<>();
-		// compute exact root distance once
-		double dx0 = qx - root.x, dy0 = qy - root.y;
-		double dRoot = Math.sqrt(dx0 * dx0 + dy0 * dy0) + queryOffset(R, root);
-		best.set(root, dRoot, R);
-
-		int sp = 0;
-		stack[sp++] = root;
-
-		while (sp != 0) {
-			Node<T> p = stack[--sp];
-
-			if (!p.hasChildren()) {
-				continue;
-			}
-
-			// Optional near-first: gather candidates and visit smaller d2 first (no alloc).
-			int nCand = 0;
-			ensureOrderAndKeys(p.nChildren);
-
-			for (int i = 0; i < p.nChildren; i++) {
-				Node<T> c = p.children[i];
-
-				// sqrt-free prune test derived from:
-				// explore if (dist(query,c) - c.maxDist) < best.metricDist
-				//
-				// dist(query,c) = sqrt(d2) + (R - c.r)
-				// => sqrt(d2) < best.metricDist + c.maxDist - (R - c.r)
-				double t = best.metricDist + c.maxDist - queryOffset(R, c);
-				if (t <= 0) {
-					continue;
-				}
-
-				double dx = qx - c.x, dy = qy - c.y;
-				double d2 = dx * dx + dy * dy;
-				if (d2 >= t * t) {
-					continue;
-				}
-
-				// Keep candidate; key by d2 (approx near-first)
-				order[nCand] = i;
-				keys[nCand] = d2;
-				nCand++;
-			}
-
-			// insertion sort (fast for small degrees; cover trees typically have small
-			// branching)
-			for (int i = 1; i < nCand; i++) {
-				int oi = order[i];
-				double ki = keys[i];
-				int j = i - 1;
-				while (j >= 0 && keys[j] > ki) {
-					keys[j + 1] = keys[j];
-					order[j + 1] = order[j];
-					j--;
-				}
-				keys[j + 1] = ki;
-				order[j + 1] = oi;
-			}
-
-			// push in reverse so nearest visited first (stack LIFO)
-			for (int idx = nCand - 1; idx >= 0; idx--) {
-				Node<T> c = p.children[order[idx]];
-
-				// Now compute exact dist (sqrt) only for survivors
-				double dx = qx - c.x, dy = qy - c.y;
-				double d2 = dx * dx + dy * dy;
-				double dist = Math.sqrt(d2) + queryOffset(R, c);
-
-				if (dist < best.metricDist) {
-					best.set(c, dist, R);
-				}
-
-				// We already know it's worth exploring based on squared prune,
-				// but best may have improved; optional re-check:
-				if (dist - c.maxDist < best.metricDist) {
-					stack[sp++] = c;
-					if (sp == stack.length) {
-						growStack();
-					}
-				}
-			}
-		}
-
-		return best;
+		Nearest<T> result = new Nearest<>();
+		search(root, qx, qy, INF, result, null);
+		return result;
 	}
 
 	/**
-	 * Finds the {@code k} stored circles with minimum clearance to the query point,
-	 * sorted by increasing metric distance (i.e. increasing clearance).
-	 * <p>
-	 * Clearance is {@code hypot(q - center) - radius}, so negative values mean the
-	 * point lies inside the corresponding circle.
+	 * Allocation-free variant of {@link #nearest(double, double)}: writes into
+	 * {@code out}.
 	 *
-	 * @param qx query point x-coordinate
-	 * @param qy query point y-coordinate
-	 * @param k  number of neighbors requested (clamped to {@link #size()})
-	 * @return an array of length {@code min(k, size)} sorted nearest-first; empty
-	 *         if the tree is empty or {@code k <= 0}
+	 * @return {@code out}, or null if empty
 	 */
-	@SuppressWarnings("unchecked")
-	public Nearest<T>[] kNearest(double qx, double qy, int k) {
-		if (root == null || k <= 0) {
-			return new Nearest[0];
+	public Nearest<T> nearest(double qx, double qy, Nearest<T> out) {
+		if (root == null) {
+			return null;
 		}
-		if (k > size) {
-			k = size;
-		}
-		final double R = maxR;
-
-		ensureStack();
-		ensureHeap(k);
-		heapSize = 0;
-
-		// seed with root's exact distance
-		double dx0 = qx - root.x, dy0 = qy - root.y;
-		double dRoot = Math.sqrt(dx0 * dx0 + dy0 * dy0) + queryOffset(R, root);
-		heapOffer(root, dRoot, k);
-
-		int sp = 0;
-		stack[sp] = root;
-		dstack[sp] = dRoot;
-		sp++;
-
-		while (sp != 0) {
-			sp--;
-			Node<T> p = stack[sp];
-			double dp = dstack[sp];
-
-			if (!p.hasChildren()) {
-				continue;
-			}
-
-			// current pruning threshold: k-th best so far (max of heap),
-			// or +inf while the heap is not yet full
-			double kth = (heapSize < k) ? Double.POSITIVE_INFINITY : heapDist[0];
-
-			int nCand = 0;
-			ensureOrderAndKeys(p.nChildren);
-
-			for (int i = 0; i < p.nChildren; i++) {
-				Node<T> c = p.children[i];
-
-				// (4) parent-distance pre-prune (no-op while kth == +inf)
-				if (Math.abs(dp - c.distToParent) - c.maxDist >= kth) {
-					continue;
-				}
-
-				// explore only if (dist(query,c) - c.maxDist) < kth
-				// => sqrt(d2) < kth + c.maxDist - (R - c.r)
-				double t = kth + c.maxDist - queryOffset(R, c);
-				if (t <= 0) {
-					continue;
-				}
-
-				double dx = qx - c.x, dy = qy - c.y;
-				double d2 = dx * dx + dy * dy;
-				if (d2 >= t * t) { // t == +inf => t*t == +inf => never prunes
-					continue;
-				}
-
-				order[nCand] = i;
-				keys[nCand] = d2;
-				nCand++;
-			}
-
-			// insertion sort by squared center distance
-			for (int i = 1; i < nCand; i++) {
-				int oi = order[i];
-				double ki = keys[i];
-				int j = i - 1;
-				while (j >= 0 && keys[j] > ki) {
-					keys[j + 1] = keys[j];
-					order[j + 1] = order[j];
-					j--;
-				}
-				keys[j + 1] = ki;
-				order[j + 1] = oi;
-			}
-
-			// push in reverse so nearest is visited first (stack LIFO)
-			for (int idx = nCand - 1; idx >= 0; idx--) {
-				Node<T> c = p.children[order[idx]];
-
-				// (3) reuse the sorted d2
-				double dist = Math.sqrt(keys[idx]) + queryOffset(R, c);
-
-				heapOffer(c, dist, k);
-
-				// threshold may have tightened after the offer; re-check subtree
-				double kthNow = (heapSize < k) ? Double.POSITIVE_INFINITY : heapDist[0];
-				if (dist - c.maxDist < kthNow) {
-					stack[sp] = c;
-					dstack[sp] = dist;
-					sp++;
-					if (sp == stack.length) {
-						growStack();
-					}
-				}
-			}
-		}
-
-		// drain the max-heap back-to-front => ascending order
-		Nearest<T>[] out = new Nearest[heapSize];
-		for (int i = heapSize - 1; i >= 0; i--) {
-			Nearest<T> n = new Nearest<>();
-			n.set(heapNode[0], heapDist[0], R);
-			out[i] = n;
-			heapRemoveMax();
-		}
+		Objects.requireNonNull(out);
+		search(root, qx, qy, INF, out, null);
 		return out;
 	}
 
+	/**
+	 * Returns up to {@code k} circles sorted by increasing clearance.
+	 */
 	@SuppressWarnings("unchecked")
-	private void ensureStack() {
-		if (stack == null) {
-			stack = new Node[64];
-			dstack = new double[64];
+	public Nearest<T>[] kNearest(double qx, double qy, int k) {
+		k = Math.min(k, size);
+		if (k <= 0) {
+			return (Nearest<T>[]) new Nearest<?>[0];
 		}
-	}
-
-	private void growStack() {
-		stack = Arrays.copyOf(stack, stack.length * 2);
-		dstack = Arrays.copyOf(dstack, dstack.length * 2);
-	}
-
-	@SuppressWarnings("unchecked")
-	private void ensureHeap(int k) {
-		if (heapNode == null || heapNode.length < k) {
-			int cap = Math.max(16, k);
-			heapNode = new Node[cap];
-			heapDist = new double[cap];
+		Nearest<T>[] out = (Nearest<T>[]) new Nearest<?>[k];
+		if (k == 1) {
+			out[0] = nearest(qx, qy);
+			return out;
 		}
+		Heap<T> heap = new Heap<>(out);
+		search(root, qx, qy, INF, null, heap);
+		heap.sort();
+		return out;
 	}
 
-	// bounded max-heap keyed by metric distance; heapDist[0] is the current
-	// k-th best (worst kept) distance once the heap is full
-	private void heapOffer(Node<T> n, double d, int k) {
-		if (heapSize < k) {
-			int i = heapSize++;
-			heapNode[i] = n;
-			heapDist[i] = d;
-			// sift up
-			while (i > 0) {
-				int par = (i - 1) >> 1;
-				if (heapDist[par] >= heapDist[i]) {
+	/**
+	 * Near-first branch-and-bound. Returns the updated cutoff (best clearance for
+	 * nearest; worst retained clearance once the kNN heap is full).
+	 */
+	private double search(Node<T> n, double qx, double qy, double cutoff, Nearest<T> single, Heap<T> heap) {
+		if (n.left == null) {
+			return heap == null ? nearestLeaf(n, qx, qy, cutoff, single) : nearestLeafK(n, qx, qy, cutoff, heap);
+		}
+
+		Node<T> a = n.left;
+		Node<T> b = n.right;
+		double da = lowerBound(a, qx, qy);
+		double db = lowerBound(b, qx, qy);
+		if (db < da) {
+			Node<T> tmp = a;
+			a = b;
+			b = tmp;
+			double d = da;
+			da = db;
+			db = d;
+		}
+
+		if (da < cutoff || cutoff == INF) {
+			cutoff = search(a, qx, qy, cutoff, single, heap);
+			// test the far child against the improved cutoff
+			if (db < cutoff || cutoff == INF) {
+				cutoff = search(b, qx, qy, cutoff, single, heap);
+			}
+		}
+		return cutoff;
+	}
+
+	/**
+	 * Returns the minimum signed clearance {@code hypot(q - c) - r} over all
+	 * circles, i.e. the largest radius a circle centred at the query point could
+	 * have without overlapping any indexed circle (negative if the point lies
+	 * inside one). Cheaper than {@link #nearest(double, double)} when the identity
+	 * of the nearest circle is not needed.
+	 *
+	 * @param qx query x
+	 * @param qy query y
+	 * @return the minimum clearance, or {@code +Infinity} if empty
+	 */
+	public double clearance(double qx, double qy) {
+		return root == null ? INF : clearance(root, qx, qy, INF);
+	}
+
+	private static double clearance(Node<?> n, double qx, double qy, double best) {
+		while (n.left != null) {
+			Node<?> a = n.left;
+			Node<?> b = n.right;
+			double da = lowerBound(a, qx, qy);
+			double db = lowerBound(b, qx, qy);
+			if (db < da) {
+				Node<?> tmp = a;
+				a = b;
+				b = tmp;
+				double d = da;
+				da = db;
+				db = d;
+			}
+			if (da >= best) {
+				return best;
+			}
+			if (db >= best) {
+				n = a;
+				continue;
+			}
+			best = clearance(a, qx, qy, best);
+			if (db >= best) {
+				return best;
+			}
+			n = b;
+		}
+
+		final double[] d = n.data;
+		final int end = n.count * 3;
+		for (int p = 0; p < end; p += 3) {
+			double r = d[p + 2];
+			if (-r >= best) {
+				continue;
+			}
+			double c = length(qx - d[p], qy - d[p + 1]) - r;
+			if (c < best) {
+				best = c;
+			}
+		}
+		return best;
+	}
+
+	private double nearestLeaf(Node<T> n, double qx, double qy, double cutoff, Nearest<T> out) {
+		final double[] data = n.data;
+		final int end = n.count * 3;
+		int winner = -1;
+		double winnerDistance = 0.0;
+
+		for (int p = 0; p < end; p += 3) {
+			double r = data[p + 2];
+			if (-r >= cutoff) {
+				continue; // even the centre cannot beat the cutoff
+			}
+			double d = length(qx - data[p], qy - data[p + 1]);
+			double clearance = d - r;
+			if (clearance < cutoff || cutoff == INF) {
+				cutoff = clearance;
+				winner = p;
+				winnerDistance = d;
+			}
+		}
+		if (winner >= 0) {
+			out.set(n, winner, winnerDistance, root.maxR);
+		}
+		return cutoff;
+	}
+
+	private double nearestLeafK(Node<T> n, double qx, double qy, double cutoff, Heap<T> heap) {
+		final double[] data = n.data;
+		final int end = n.count * 3;
+		for (int p = 0; p < end; p += 3) {
+			double r = data[p + 2];
+			if (-r >= cutoff) {
+				continue;
+			}
+			double d = length(qx - data[p], qy - data[p + 1]);
+			double clearance = d - r;
+			if (clearance < cutoff || cutoff == INF) {
+				cutoff = heap.offer(n, p, d, root.maxR);
+			}
+		}
+		return cutoff;
+	}
+
+	/** Bounded max-heap that uses the output array as storage. */
+	private static final class Heap<T> {
+		final Nearest<T>[] items;
+		int size;
+
+		Heap(Nearest<T>[] items) {
+			this.items = items;
+		}
+
+		double offer(Node<T> n, int p, double distance, double R) {
+			final Nearest<T>[] a = items;
+			if (size < a.length) {
+				Nearest<T> item = new Nearest<>();
+				item.set(n, p, distance, R);
+				a[size++] = item;
+				if (size < a.length) {
+					return INF;
+				}
+				for (int i = (size >>> 1) - 1; i >= 0; i--) { // Floyd heapify
+					siftDown(i, size);
+				}
+			} else {
+				a[0].set(n, p, distance, R); // reuse evicted result
+				siftDown(0, size);
+			}
+			return a[0].clearance;
+		}
+
+		private void siftDown(int i, int end) {
+			final Nearest<T>[] a = items;
+			Nearest<T> item = a[i];
+			double key = item.clearance;
+			int half = end >>> 1;
+			while (i < half) {
+				int child = (i << 1) + 1;
+				int right = child + 1;
+				if (right < end && a[right].clearance > a[child].clearance) {
+					child = right;
+				}
+				Nearest<T> c = a[child];
+				if (c.clearance <= key) {
 					break;
 				}
-				swapHeap(par, i);
-				i = par;
+				a[i] = c;
+				i = child;
 			}
-		} else if (d < heapDist[0]) {
-			heapNode[0] = n;
-			heapDist[0] = d;
-			siftDown(0);
+			a[i] = item;
 		}
-	}
 
-	private void heapRemoveMax() {
-		int last = --heapSize;
-		heapNode[0] = heapNode[last];
-		heapDist[0] = heapDist[last];
-		heapNode[last] = null;
-		if (heapSize > 0) {
-			siftDown(0);
-		}
-	}
-
-	private void siftDown(int i) {
-		int half = heapSize >> 1;
-		while (i < half) {
-			int l = (i << 1) + 1;
-			int r = l + 1;
-			int big = (r < heapSize && heapDist[r] > heapDist[l]) ? r : l;
-			if (heapDist[big] <= heapDist[i]) {
-				break;
+		/** In-place heap sort into ascending clearance. */
+		void sort() {
+			final Nearest<T>[] a = items;
+			for (int end = size - 1; end > 0; end--) {
+				Nearest<T> max = a[0];
+				a[0] = a[end];
+				a[end] = max;
+				siftDown(0, end);
 			}
-			swapHeap(big, i);
-			i = big;
 		}
 	}
 
-	private void swapHeap(int a, int b) {
-		Node<T> tn = heapNode[a];
-		heapNode[a] = heapNode[b];
-		heapNode[b] = tn;
-		double td = heapDist[a];
-		heapDist[a] = heapDist[b];
-		heapDist[b] = td;
-	}
-
-	private void ensureOrderAndKeys(int needed) {
-		if (order == null || order.length < needed) {
-			int cap = 1;
-			while (cap < needed) {
-				cap <<= 1;
-			}
-			order = new int[cap];
-			keys = new double[cap];
-		}
-	}
-
-	private static double covDist(int level) {
-		return Math.scalb(1.0, level); // 2^level
-	}
-
-	private static int levelFromDist(double dist) {
-		return Math.getExponent(dist); // floor(log2(dist)) for dist>0
-	}
+	// ------------------------------------------------------------------
+	// BVH node
+	// ------------------------------------------------------------------
 
 	private static final class Node<T> {
-		double x, y, r;
-		int level;
+		// bounding box of centres (not circumferences), plus radius range
+		double minX, minY, maxX, maxY;
+		double minR, maxR;
 
-		// metric bookkeeping
-		double distToParent; // circle-circle metric distance to parent
-		double maxDist; // max metric distance from this node to any descendant
+		Node<T> left, right;
+		int height;
 
-		// parent pointers (speeds leaf detaches)
-		Node<T> parent;
-		int parentIndex = -1;
+		// leaves only: interleaved [x0, y0, r0, x1, ...]; +1 slot for overflow
+		double[] data;
+		Object[] values;
+		int count;
 
-		T value;
+		/** Empty leaf. */
+		Node(int leafSize) {
+			data = new double[(leafSize + 1) * 3];
+			values = new Object[leafSize + 1];
+		}
 
-		Node<T>[] children;
-		int nChildren;
+		/** Internal node. */
+		Node(Node<T> a, Node<T> b) {
+			join(a, b);
+		}
 
 		@SuppressWarnings("unchecked")
-		Node(double x, double y, double r, T value, int level) {
-			this.x = x;
-			this.y = y;
-			this.r = r;
-			this.value = value;
-			this.level = level;
-			this.children = new Node[0];
+		T value(int i) {
+			return (T) values[i];
 		}
 
-		boolean hasChildren() {
-			return nChildren != 0;
-		}
-
-		void ensureChildCap(int cap) {
-			if (children.length >= cap) {
-				return;
+		void append(double x, double y, double r, T value) {
+			int i = count++;
+			int p = i * 3;
+			data[p] = x;
+			data[p + 1] = y;
+			data[p + 2] = r;
+			values[i] = value;
+			if (i == 0) {
+				minX = maxX = x;
+				minY = maxY = y;
+				minR = maxR = r;
+			} else {
+				expand(x, y, r);
 			}
-			int newCap = Math.max(4, children.length * 2);
-			if (newCap < cap) {
-				newCap = cap;
+		}
+
+		void expand(double x, double y, double r) {
+			if (x < minX) {
+				minX = x;
 			}
-			children = Arrays.copyOf(children, newCap);
-		}
-
-		void addChild(Node<T> c, double distThisToChild) {
-			ensureChildCap(nChildren + 1);
-			int idx = nChildren++;
-			children[idx] = c;
-
-			c.parent = this;
-			c.parentIndex = idx;
-			c.distToParent = distThisToChild;
-		}
-
-		void removeChildAt(int idx) {
-			int last = --nChildren;
-			if (idx != last) {
-				Node<T> moved = children[last];
-				children[idx] = moved;
-				moved.parentIndex = idx;
+			if (x > maxX) {
+				maxX = x;
 			}
-			children[last] = null;
+			if (y < minY) {
+				minY = y;
+			}
+			if (y > maxY) {
+				maxY = y;
+			}
+			if (r < minR) {
+				minR = r;
+			}
+			if (r > maxR) {
+				maxR = r;
+			}
 		}
 
-		void adjustMaxDist(double maybe) {
-			if (maybe > maxDist) {
-				maxDist = maybe;
+		/** Increase in the sum of the x/y/r extents if (x, y, r) were added. */
+		double enlargement(double x, double y, double r) {
+			return gap(x, minX, maxX) + gap(y, minY, maxY) + gap(r, minR, maxR);
+		}
+
+		void join(Node<T> a, Node<T> b) {
+			left = a;
+			right = b;
+			minX = Math.min(a.minX, b.minX);
+			minY = Math.min(a.minY, b.minY);
+			maxX = Math.max(a.maxX, b.maxX);
+			maxY = Math.max(a.maxY, b.maxY);
+			minR = Math.min(a.minR, b.minR);
+			maxR = Math.max(a.maxR, b.maxR);
+			height = 1 + Math.max(a.height, b.height);
+		}
+
+		/** Median split along the widest of x / y / r; this leaf keeps the lower half. */
+		Node<T> split(int leafSize) {
+			double sx = maxX - minX;
+			double sy = maxY - minY;
+			double sr = maxR - minR;
+			int axis = sx >= sy ? 0 : 1;
+			if (sr > Math.max(sx, sy)) {
+				axis = 2;
+			}
+			sortByAxis(axis);
+
+			int mid = count >>> 1;
+			int oldCount = count;
+			Node<T> other = new Node<>(leafSize);
+			for (int i = mid; i < oldCount; i++) {
+				int p = i * 3;
+				other.append(data[p], data[p + 1], data[p + 2], value(i));
+				values[i] = null;
+			}
+
+			count = mid;
+			minX = maxX = data[0];
+			minY = maxY = data[1];
+			minR = maxR = data[2];
+			for (int i = 1; i < mid; i++) {
+				int p = i * 3;
+				expand(data[p], data[p + 1], data[p + 2]);
+			}
+			return new Node<>(this, other);
+		}
+
+		/** Insertion sort by one axis (only during splits). */
+		private void sortByAxis(int axis) {
+			final double[] d = data;
+			final Object[] v = values;
+			for (int i = 1; i < count; i++) {
+				int p = i * 3;
+				double key = d[p + axis];
+				if (d[p - 3 + axis] <= key) {
+					continue;
+				}
+				double x = d[p], y = d[p + 1], r = d[p + 2];
+				Object value = v[i];
+				int j = i;
+				do {
+					int dst = j * 3;
+					int src = dst - 3;
+					d[dst] = d[src];
+					d[dst + 1] = d[src + 1];
+					d[dst + 2] = d[src + 2];
+					v[j] = v[j - 1];
+					j--;
+				} while (j > 0 && d[(j - 1) * 3 + axis] > key);
+				int dst = j * 3;
+				d[dst] = x;
+				d[dst + 1] = y;
+				d[dst + 2] = r;
+				v[j] = value;
 			}
 		}
 	}
 
+	// ------------------------------------------------------------------
+	// Result
+	// ------------------------------------------------------------------
+
+	/**
+	 * A nearest-circle result. May be reused across calls via
+	 * {@link CircleIndex#nearest(double, double, Nearest)}.
+	 *
+	 * @param <T> stored value type
+	 */
 	public static final class Nearest<T> {
-		/** Value associated with the nearest circle. */
+		/** Value associated with the circle. */
 		public T value;
-
-		/** X-coordinate of the nearest circle center. */
+		/** Circle centre x. */
 		public double cx;
-
-		/** Y-coordinate of the nearest circle center. */
+		/** Circle centre y. */
 		public double cy;
-
-		/** Radius of the nearest circle. */
+		/** Circle radius. */
 		public double cr;
-
-		/** Metric distance {@code D((qx, qy, R=maxR), (cx, cy, r))}. */
+		/** Embedded metric distance {@code hypot(q - c) + (maxR - r)}. */
 		public double metricDist;
-
-		/**
-		 * Signed Euclidean distance from the query point to the nearest circle
-		 * boundary: {@code hypot(q - c) - r = metricDist - R}.
-		 * <p>
-		 * Positive values mean the query lies outside the circle, zero means it lies on
-		 * the boundary, and negative values mean it lies inside the circle.
-		 */
+		/** Signed clearance {@code hypot(q - c) - r}; negative when inside. */
 		public double clearance;
 
-		void set(Node<T> n, double metricDist, double R) {
-			this.value = n.value;
-			this.cx = n.x;
-			this.cy = n.y;
-			this.cr = n.r;
-			this.metricDist = metricDist;
-			this.clearance = metricDist - R;
+		private void set(Node<T> n, int p, double distance, double R) {
+			double[] data = n.data;
+			cx = data[p];
+			cy = data[p + 1];
+			cr = data[p + 2];
+			value = n.value(p / 3);
+			clearance = distance - cr;
+			metricDist = distance + (R - cr);
 		}
 	}
 }
