@@ -33,8 +33,6 @@ public class BenchmarkPointDistanceIndex {
     private Geometry geometry;
     private Coordinate[] queryPoints;
     private PointDistanceIndex ild;
-    private PointDistanceIndexLegacy legacy;
-    private PointDistanceIndexQueryEval queryEval;
     private IndexedFacetDistance ifd;
 
     private static final int NUM_QUERIES = 10_000;
@@ -50,8 +48,6 @@ public class BenchmarkPointDistanceIndex {
 
         // Initialize both indexes
         ild = new PointDistanceIndex(geometry);
-        legacy = new PointDistanceIndexLegacy(geometry);
-        queryEval = new PointDistanceIndexQueryEval(geometry);
         ifd = new IndexedFacetDistance(geometry);
 
         // Generate random query points
@@ -99,37 +95,8 @@ public class BenchmarkPointDistanceIndex {
     }
 
     @Benchmark
-    @OperationsPerInvocation(NUM_QUERIES)
-    public void benchLegacy(Blackhole bh) {
-        for (Coordinate c : queryPoints) {
-            bh.consume(legacy.unsignedDistance(c));
-        }
-    }
-
-    @Benchmark
-    @OperationsPerInvocation(NUM_QUERIES)
-    public void benchLegacySigned(Blackhole bh) {
-        for (Coordinate c : queryPoints) {
-            bh.consume(legacy.distance(c));
-        }
-    }
-
-    @Benchmark
-    @OperationsPerInvocation(NUM_QUERIES)
-    public void benchQueryEval(Blackhole bh) {
-        for (Coordinate c : queryPoints) {
-            bh.consume(queryEval.unsignedDistance(c));
-        }
-    }
-
-    @Benchmark
     public Object buildPointDistanceIndex() {
         return new PointDistanceIndex(geometry);
-    }
-
-    @Benchmark
-    public Object buildLegacy() {
-        return new PointDistanceIndexLegacy(geometry);
     }
 
     @Benchmark
